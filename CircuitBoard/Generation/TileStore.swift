@@ -55,6 +55,9 @@ final class TileStore: @unchecked Sendable {
     /// needs it to know which slots are safe to evict.
     private var wanted: Set<Int> = []
     private var running = 0
+    /// Which board `inFlight` belongs to. A worker left over from an earlier one
+    /// must not strike off the same index now in flight for the new.
+    private var board: UInt64 = 0
 
     private let lock = NSLock()
 
@@ -108,6 +111,7 @@ final class TileStore: @unchecked Sendable {
         filler = newFiller
         pool.removeAll(keepingCapacity: true)
         inFlight.removeAll(keepingCapacity: true)
+        board &+= 1
         pending.removeAll(keepingCapacity: true)
         // Straight onto the launch lane. The argument for bursting is that
         // nothing valid is on screen, and a slider change has just made that
@@ -126,13 +130,6 @@ final class TileStore: @unchecked Sendable {
         // rather than written into a slot someone else now owns.
         ring.invalidate()
         return true
-    }
-
-    /// True until a filler has been handed over — the renderer only knows the
-    /// drawable scale once it has drawn a frame.
-    var needsFiller: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return filler == nil
     }
 
     /// Takes this frame's wanted list, nearest to the viewport first, and gets
@@ -172,19 +169,24 @@ final class TileStore: @unchecked Sendable {
             let lane = currentLane
             let currentKeep = keep
             let currentWanted = wanted
+            let currentBoard = board
+            // Read with the parameters, so the claim below can tell if they
+            // have gone stale in between.
+            let currentEpoch = ring.epoch
             inFlight.insert(index)
             running += 1
             lock.unlock()
 
             // Already there — nothing to do but release the accounting and move
             // on to the next one.
-            guard !ring.isResident(index) else { release(index); continue }
+            guard !ring.isResident(index) else { release(index, board: currentBoard); continue }
 
             // No evictable slot: the ring is full of tiles that are on screen
             // or already generating. Give up for this frame rather than
             // spinning through the rest of the list to be told the same thing.
-            guard let claim = ring.claim(index, keeping: currentKeep, wanted: currentWanted) else {
-                release(index)
+            guard let claim = ring.claim(index, keeping: currentKeep, wanted: currentWanted,
+                                         epoch: currentEpoch) else {
+                release(index, board: currentBoard)
                 return
             }
 
@@ -196,7 +198,7 @@ final class TileStore: @unchecked Sendable {
                     ring.abandon(claim.slot, index: index, epoch: claim.epoch)
                     return
                 }
-                defer { self.release(index); self.pump() }
+                defer { self.release(index, board: currentBoard); self.pump() }
 
                 // Taken from the pool, or built here — outside the lock, since
                 // a generator allocates five grid-sized buffers.
@@ -251,9 +253,9 @@ final class TileStore: @unchecked Sendable {
     /// Caller must hold the lock.
     private var currentLane: Lane { bursting ? burst : cruise }
 
-    private func release(_ index: Int) {
+    private func release(_ index: Int, board owner: UInt64) {
         lock.lock()
-        inFlight.remove(index)
+        if owner == board { inFlight.remove(index) }
         running -= 1
         lock.unlock()
     }

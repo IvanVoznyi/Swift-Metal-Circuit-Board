@@ -23,12 +23,11 @@ final class RoutingGrid {
     private let wordCount: Int
     private let hugStore: UnsafeMutableBufferPointer<UInt8>
     
-    /// Bumped by every change `blocked` can see — occupancy and the hug field
-    /// both. It lets a caller cache something derived from the grid and know
-    /// exactly when to throw it away; `Router`'s component labels are the one
-    /// that matters, and they are only sound because this counts hug changes
-    /// too, `blocked(_:_:1)` being a hug lookup.
-    private(set) var version: UInt64 = 0
+    /// Bumped whenever copper may have been REMOVED, and only then. Adding
+    /// copper can split a pocket but never join two, so what `Router` remembers
+    /// about unreachable pockets stays true across every `claim` and has to be
+    /// thrown away only here.
+    private(set) var releaseEpoch: UInt64 = 0
     
     /// Visited marks for the local hug repair. Separate from the field itself
     /// because the repair has to propagate *through* cells whose value is
@@ -112,7 +111,7 @@ final class RoutingGrid {
     }
     
     func clear() {
-        version &+= 1
+        releaseEpoch &+= 1
         occWords.update(repeating: 0, count: wordCount)
         hugStore.update(repeating: 0)
         pendingCount = 0
@@ -131,7 +130,6 @@ final class RoutingGrid {
     }
     
     func markBox(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int) {
-        version &+= 1
         let ly = max(0, y0), hy = min(rows - 1, y1)
         let lx = max(0, x0), hx = min(cols - 1, x1)
         guard ly <= hy, lx <= hx else { return }
@@ -170,14 +168,10 @@ final class RoutingGrid {
     /// lanes want exactly this: reserved before the field is built, released
     /// one at a time as each port takes its turn.
     ///
-    /// Returns false if it was already copper. It exists so that writing to
-    /// `occ` goes through something that bumps `version`; a raw write would
-    /// leave a cached component label looking valid after the grid moved under
-    /// it.
+    /// Returns false if it was already copper.
     @discardableResult
     func reserve(_ i: Int) -> Bool {
         guard !isSet(i) else { return false }
-        version &+= 1
         set(i)
         return true
     }
@@ -203,7 +197,7 @@ final class RoutingGrid {
         // Anything marked and not yet settled would be lost outside the box,
         // where nothing recomputes it.
         if pendingCount > 0 { settleHug() }
-        version &+= 1
+        releaseEpoch &+= 1
         
         var x0 = cols, y0 = rows, x1 = -1, y1 = -1
         for i in cells {
@@ -362,7 +356,6 @@ final class RoutingGrid {
     /// distances, and every previously stored value was already exact, so this
     /// lands on precisely the field a full rebuild would produce.
     func settleHug() {
-        version &+= 1
         guard pendingCount > 0 else { return }
         frontier.update(from: pendingSources, count: pendingCount)
         frontCount = pendingCount
@@ -379,7 +372,7 @@ final class RoutingGrid {
     /// Full multi-source rebuild. Only needed after cells are *released*
     /// (the per-port seam lanes), where distances can grow.
     func rebuildHug() {
-        version &+= 1
+        releaseEpoch &+= 1
         hugStore.update(repeating: 0)
         pendingCount = 0
         

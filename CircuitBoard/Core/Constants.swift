@@ -384,6 +384,15 @@ enum Anim {
     /// tile on every layer is ready, and then all of it arrives together.
     static let introFade: Double = 0.9
 
+    /// Seconds one board takes to dissolve into the next.
+    static let boardDissolve: Double = 0.45
+
+    /// How much of the outgoing board is left, 1 to 0.
+    static func outgoingWeight(swappedAt: Double, now: Double) -> Float {
+        let t = min(max((now - swappedAt) / boardDissolve, 0), 1)
+        return Float(1 - t * t * (3 - 2 * t))
+    }
+
     /// How opaque the board is, given when it was first complete. Nil means it
     /// still is not — draw nothing rather than a board with holes in the
     /// distance.
@@ -629,14 +638,15 @@ enum Layout {
     // ── Per-slot capacities ─────────────────────────────────────────────────
     // Measured worst case over ±12 tiles at every slider maximum and board
     // widths up to 3200 points (a 6K display): 741 path points, 97 traces,
-    // 1295 solids, 160 numbers. These carry roughly 2.5× headroom and cost
+    // 1295 solids. Numbers were re-measured at 376 for the same extremes, which
+    // is why glyphs get 512. These carry roughly 2.5× headroom and cost
     // ~1.6 MB per slot, ~25 MB for the whole ring — allocated once, never
     // grown. A tile that would exceed one is clamped rather than allowed to
     // allocate on a worker thread.
     static let maxPathPoints = 2048
     static let maxTraces = 256
     static let maxSolids = 4096
-    static let maxGlyphs = 256
+    static let maxGlyphs = 512
     static let glyphAtlasWidth = 1024
     static let glyphAtlasHeight = 1024
 }

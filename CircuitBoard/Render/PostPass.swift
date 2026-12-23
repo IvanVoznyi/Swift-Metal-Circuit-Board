@@ -48,6 +48,13 @@ final class PostPass {
 
     private(set) var sceneTexture: MTLTexture?
 
+    /// The board being replaced, drawn whole into its own target and laid over
+    /// the new one at a falling weight. Two finished pictures, because fading the
+    /// boards themselves would show the background through both at the halfway
+    /// point. Exists only while there is an outgoing board.
+    private var outgoingScene: MTLTexture?
+    private let dissolve: MTLRenderPipelineState
+
     init?(device: MTLDevice, drawableFormat: MTLPixelFormat) {
         self.device = device
         let library = device.makeDefaultLibrary()
@@ -72,6 +79,20 @@ final class PostPass {
               let bv = make("fullscreenVertex", "bloomBlurVertical", format: Self.hdrFormat),
               let comp = make("fullscreenVertex", "compositeFragment", format: drawableFormat)
         else { return nil }
+        let over = MTLRenderPipelineDescriptor()
+        over.label = "dissolve"
+        over.vertexFunction = library.makeFunction(name: "fullscreenVertex")
+        over.fragmentFunction = library.makeFunction(name: "dissolveFragment")
+        let a = over.colorAttachments[0]!
+        a.pixelFormat = Self.hdrFormat
+        a.isBlendingEnabled = true
+        a.sourceRGBBlendFactor = .sourceAlpha
+        a.destinationRGBBlendFactor = .oneMinusSourceAlpha
+        a.sourceAlphaBlendFactor = .one
+        a.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        guard let dissolve = try? device.makeRenderPipelineState(descriptor: over)
+        else { return nil }
+        self.dissolve = dissolve
         self.temporalPSO = temporal
         self.background = bg
         self.dofH = dofHPSO
@@ -131,13 +152,48 @@ final class PostPass {
     /// background gradient is already laid down.
     func beginScene(in command: MTLCommandBuffer) -> MTLRenderCommandEncoder? {
         guard let targets else { return nil }
+        return openScene(targets.scene, name: "scene", in: command)
+    }
+
+    /// The same, for the board on its way out. Encode it before `beginScene`,
+    /// then lay it over with `drawOutgoing`.
+    func beginOutgoingScene(in command: MTLCommandBuffer) -> MTLRenderCommandEncoder? {
+        guard let scene = targets?.scene else { return nil }
+        if outgoingScene?.width != scene.width || outgoingScene?.height != scene.height {
+            let d = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: Self.hdrFormat, width: scene.width, height: scene.height,
+                mipmapped: false)
+            d.usage = [.renderTarget, .shaderRead]
+            d.storageMode = .private
+            outgoingScene = device.makeTexture(descriptor: d)
+        }
+        guard let outgoingScene else { return nil }
+        return openScene(outgoingScene, name: "outgoing scene", in: command)
+    }
+
+    /// Last thing into the scene pass, so everything downstream — temporal, blur,
+    /// bloom — sees one picture.
+    func drawOutgoing(weight: Float, in enc: MTLRenderCommandEncoder) {
+        guard let outgoingScene else { return }
+        var weight = weight
+        enc.setRenderPipelineState(dissolve)
+        enc.setFragmentTexture(outgoingScene, index: 0)
+        enc.setFragmentBytes(&weight, length: MemoryLayout<Float>.stride, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    }
+
+    /// The dissolve is over; give the target back.
+    func releaseOutgoing() { outgoingScene = nil }
+
+    private func openScene(_ target: MTLTexture, name: String,
+                           in command: MTLCommandBuffer) -> MTLRenderCommandEncoder? {
         let d = MTLRenderPassDescriptor()
-        d.colorAttachments[0].texture = targets.scene
+        d.colorAttachments[0].texture = target
         d.colorAttachments[0].loadAction = .dontCare   // the gradient covers every pixel
         d.colorAttachments[0].storeAction = .store
-        timer?.attach(to: d, name: "scene")
+        timer?.attach(to: d, name: name)
         guard let enc = command.makeRenderCommandEncoder(descriptor: d) else { return nil }
-        enc.label = "scene"
+        enc.label = name
         enc.setRenderPipelineState(background)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         return enc

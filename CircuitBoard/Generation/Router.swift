@@ -1,11 +1,24 @@
 import Foundation
 import simd
 
-/// Binary-heap A* over the routing grid: octile moves, no corner cutting, a
+/// Everything A* knows about one cell, in twelve bytes on one cache line.
+///
+/// `stamp` is the search generation: even while the cell is open, odd once it
+/// is closed. `recent` holds the last `Routing.spikeWindow` directions of the
+/// path reaching the cell, one nibble each, newest in the low bits, 0xF for "no
+/// history". The newest nibble IS the direction of arrival, and the parent is
+/// the cell one step back along it, so neither is stored.
+private struct RouteNode {
+    var g: Float
+    var stamp: UInt32
+    var recent: UInt32
+}
+
+/// Bucket-queue A* over the routing grid: octile moves, no corner cutting, a
 /// turn penalty, and a per-hug-level step multiplier that makes riding an
 /// existing corridor cheaper than crossing open board.
 ///
-/// The four per-node arrays are allocated once for the whole tile and reused
+/// The per-node records are allocated once for the whole tile and reused
 /// across every route through a generation stamp, instead of being refilled
 /// per call — a tile routes a few hundred times, and `Float32Array(N).fill()`
 /// four times per route was pure overhead.
@@ -13,31 +26,30 @@ final class Router {
     private let grid: RoutingGrid
     private let count: Int
 
-    private let gScore: UnsafeMutableBufferPointer<Float>
-    private let cameFrom: UnsafeMutableBufferPointer<Int32>
-    private let dirOf: UnsafeMutableBufferPointer<Int8>
-    /// The last `Routing.spikeWindow` directions of the path reaching each cell,
-    /// one nibble each, newest in the low bits, 0xF for "no history". Six
-    /// dependent loads down the `cameFrom` chain per neighbour cost 70% of a
-    /// tile; this is one load per pop and one AND per neighbour.
-    private let recentDirs: UnsafeMutableBufferPointer<UInt32>
-    private let visitStamp: UnsafeMutableBufferPointer<UInt32>
-    private let closedStamp: UnsafeMutableBufferPointer<UInt32>
+    private let nodes: UnsafeMutablePointer<RouteNode>
+    /// Linear-index step for each of the eight directions.
+    private let offsets: UnsafeMutablePointer<Int>
     private var generation: UInt32 = 0
 
-    /// The reachability pre-pass: its own visited stamp and a plain FIFO.
+    /// The reachability pre-pass: its own visited stamp and a FIFO per end.
     private let reachStamp: UnsafeMutableBufferPointer<UInt32>
     private let reachQueue: UnsafeMutableBufferPointer<Int32>
+    private let reachQueue2: UnsafeMutableBufferPointer<Int32>
     private var reachGeneration: UInt32 = 0
 
-    /// Component id per cell, written by a pre-pass that drained without
-    /// finding its goal — at that point the queue it walked *is* the component.
-    /// Ids are minted monotonically and never reused, so an epoch is discarded
-    /// by moving `firstValidLabel` forward rather than by clearing 16k cells.
+    /// Pocket id per cell, written by a flood that drained without meeting the
+    /// other end — at that point the queue it walked *is* the pocket.
+    ///
+    /// One set per keepout. A pocket walked at keepout 1 is smaller than the
+    /// same pocket at 0, so reading it back for a thinner trace could refuse a
+    /// route that exists. Ids are minted monotonically and never reused, so
+    /// an epoch is discarded by moving `firstValidLabel` forward rather than by
+    /// clearing 16k cells.
     private let label: UnsafeMutableBufferPointer<UInt32>
+    private let label1: UnsafeMutableBufferPointer<UInt32>
     private var nextLabel: UInt32 = 1
     private var firstValidLabel: UInt32 = 1
-    private var labelVersion: UInt64 = .max
+    private var labelEpoch: UInt64 = .max
 
     /// A monotone bucket queue, in place of the binary heap this used to be.
     ///
@@ -80,21 +92,13 @@ final class Router {
     init(grid: RoutingGrid) {
         self.grid = grid
         count = grid.count
-        gScore = .allocate(capacity: count)
-        cameFrom = .allocate(capacity: count)
-        dirOf = .allocate(capacity: count)
-        recentDirs = .allocate(capacity: count)
-        visitStamp = .allocate(capacity: count)
-        closedStamp = .allocate(capacity: count)
         reachStamp = .allocate(capacity: count)
         reachQueue = .allocate(capacity: count)
         label = .allocate(capacity: count)
-        gScore.initialize(repeating: .infinity)
-        cameFrom.initialize(repeating: -1)
-        dirOf.initialize(repeating: -1)
-        recentDirs.initialize(repeating: Router.noHistory)
-        visitStamp.initialize(repeating: 0)
-        closedStamp.initialize(repeating: 0)
+        label1 = .allocate(capacity: count)
+        reachQueue2 = .allocate(capacity: count)
+        label1.initialize(repeating: 0)
+        reachQueue2.initialize(repeating: 0)
         reachStamp.initialize(repeating: 0)
         reachQueue.initialize(repeating: 0)
         label.initialize(repeating: 0)
@@ -105,19 +109,20 @@ final class Router {
         bucketHead.initialize(repeating: -1, count: Router.bucketCount)
         entryCell.initialize(repeating: 0, count: heapCapacity)
         entryNext.initialize(repeating: -1, count: heapCapacity)
+        nodes = .allocate(capacity: count)
+        nodes.initialize(repeating: RouteNode(g: 0, stamp: 0, recent: 0), count: count)
+        offsets = .allocate(capacity: 8)
+        for d in 0..<8 { offsets[d] = Router.dy(d) * grid.cols + Router.dx(d) }
         rebuildLanes()
     }
 
     deinit {
-        gScore.deallocate()
-        cameFrom.deallocate()
-        dirOf.deallocate()
-        recentDirs.deallocate()
-        visitStamp.deallocate()
-        closedStamp.deallocate()
+        nodes.deallocate(); offsets.deallocate()
         reachStamp.deallocate()
         reachQueue.deallocate()
         label.deallocate()
+        label1.deallocate()
+        reachQueue2.deallocate()
         bucketHead.deallocate()
         entryCell.deallocate()
         entryNext.deallocate()
@@ -308,16 +313,10 @@ final class Router {
     // A set bit (1) means that direction is considered "opposed"
     // to the current heading and may be skipped by the router.
     //
-    static let opposed: [UInt32] = [
-        0x38, // E
-        0x70, // SE
-        0xE0, // S
-        0xC1, // SW
-        0x83, // W
-        0x07, // NW
-        0x0E, // N
-        0x1C  // NE
-    ]
+    // One byte per heading, E in the lowest: a shift instead of an array
+    // access, which would bounds-check in the innermost loop.
+    //   NE 1C | N 0E | NW 07 | W 83 | SW C1 | S E0 | SE 70 | E 38
+    static let opposed: UInt64 = 0x1C0E_0783_C1E0_7038
 
     // --- The Octile Turn Step Distance Calculator (Shortest Angular Delta) ---
     // Calculates the minimum discrete turn steps required to transition between two 8-way directional indices (0 through 7).
@@ -388,7 +387,7 @@ final class Router {
     //
     // 2. Sentinel Check & Mask Accumulation:
     //    - Compares each extracted direction index against the sentinel value `0xF` (which flags an uninitialized or empty history slot).
-    //    - For every valid directional step found, looks up its opposed direction bitmask in `Router.opposedDirectionMasks` (covering 135-degree to 180-degree back-turns)
+    //    - For every valid directional step found, looks up its opposed direction bitmask in `Router.opposed` (covering 135-degree to 180-degree back-turns)
     //      and merges it into the cumulative `forbiddenMask` via bitwise OR (`|=`).
     //
     // 3. Early Turn Pruning in Pathfinding Loops:
@@ -453,7 +452,7 @@ final class Router {
             
             // Skip unset/sentinel history nibbles (0xF)
             if directionIndex != 0xF {
-                cumulativeForbiddenMask |= Router.opposed[Int(directionIndex)]
+                cumulativeForbiddenMask |= UInt32(truncatingIfNeeded: Router.opposed >> UInt64(directionIndex * 8)) & 0xFF
             }
             
             // Shift to inspect the previous 4-bit directional step
@@ -467,73 +466,70 @@ final class Router {
 
     /// Is `goal` reachable from `start` under the router's own move rule?
     ///
-    /// Ninety-five percent of route requests have no corridor at all — a pad
+    /// Ninety-nine percent of route requests have no corridor at all — a pad
     /// walled in by its own footprint's keepout, a pocket the last claim sealed
     /// — and A* proves that the expensive way: it drains its open list through
     /// the whole pocket, evaluating a lane multiplier and a turn cost at every
     /// one of some hundreds of pops, because a heap cannot know it is enclosed
-    /// until it is empty. This answers the same question with a FIFO and two
-    /// byte loads per neighbour.
+    /// until it is empty. This answers the same question with a FIFO at each
+    /// end: the move rule is symmetric, so whichever end is walled in drains
+    /// first, and a refusal costs the smaller pocket rather than the open board.
     ///
     /// Only a false *reject* could change a board, so the move rule below is
     /// the router's own, unrelaxed. Over-accepting is free: A* then runs and
-    /// fails exactly as it used to, which across the whole test matrix happens
-    /// seven times in 33,000 routes.
+    /// returns nil. Do not cap the floods on that account, though: measured,
+    /// letting A* discover the failures instead was up to 35x slower.
     private func reachable(from start: Int, to goal: Int, keepout r: Int) -> Bool {
         if start == goal { return true }
         let cols = grid.cols, rows = grid.rows
-
-        // A drained probe leaves the pocket it walked labelled, and a failed
-        // route changes nothing on the grid — so the next probe out of that
-        // same pocket, and there are usually several before anything is
-        // claimed, costs two loads instead of another walk.
-        if grid.version != labelVersion {
+        // Copper only ever being added can split a pocket but never join two,
+        // so a pocket walked earlier stays a valid superset until a release.
+        if grid.releaseEpoch != labelEpoch {
             firstValidLabel = nextLabel
-            labelVersion = grid.version
+            labelEpoch = grid.releaseEpoch
         }
-        let known = label[start]
-        if known >= firstValidLabel { return component(known, touches: goal) }
+        // Every trace class today is keepout 0 or 1; anything wider still routes
+        // correctly, it just does not remember its pockets.
+        let remembers = r <= 1
+        let lab = r == 0 ? label : label1
+        let ls = remembers ? lab[start] : 0
+        if ls >= firstValidLabel { if !component(ls, touches: goal, lab) { return false } }
+        else if remembers {
+            // An unblocked goal in a known pocket the start is not part of.
+            let lg = lab[goal]
+            if lg >= firstValidLabel && !grid.blockedAt(goal, r) { return false }
+        }
 
-        reachGeneration &+= 1
-        if reachGeneration == 0 { reachStamp.update(repeating: 0); reachGeneration = 1 }
-        let gen = reachGeneration
+        reachGeneration &+= 2
+        if reachGeneration < 2 { reachStamp.update(repeating: 0); reachGeneration = 2 }
+        let genS = reachGeneration, genG = reachGeneration + 1
+        let stamp = reachStamp.baseAddress!
+        let qS = reachQueue.baseAddress!, qG = reachQueue2.baseAddress!
+        var hS = 0, tS = 1, hG = 0, tG = 1
+        stamp[start] = genS; stamp[goal] = genG
+        qS[0] = Int32(bitPattern: UInt32((start / cols) << 16 | (start % cols)))
+        qG[0] = Int32(bitPattern: UInt32((goal / cols) << 16 | (goal % cols)))
 
-        var head = 0, tail = 0
-        reachStamp[start] = gen
-        // Packed (y << 16 | x): the queue carries the coordinates it already
-        // knows rather than making the next pop divide them back out.
-        reachQueue[tail] = Int32(bitPattern: UInt32((start / cols) << 16 | (start % cols)))
-        tail += 1
-
-        // Enqueue if unvisited and enterable. Reports the goal the moment it is
-        // touched — and the goal is exempt from the occupancy test exactly as it
-        // is in `route`, because a trace is allowed to land on copper there.
-        // Blocked cells get stamped too: they are never enqueued, but stamping
-        // them keeps the next neighbour that looks at them from testing again.
+        // One pop. Returns true when it touches the other flood.
         @inline(__always)
-        func step(_ ni: Int, _ nx: Int, _ ny: Int) -> Bool {
-            if ni == goal { return true }
-            if reachStamp[ni] == gen { return false }
-            reachStamp[ni] = gen
-            if grid.blockedAt(ni, r) { return false }
-            reachQueue[tail] = Int32(bitPattern: UInt32(ny << 16 | nx))
-            tail += 1
-            return false
-        }
-
-        while head < tail {
-            let packed = UInt32(bitPattern: reachQueue[head]); head += 1
+        func pop(_ q: UnsafeMutablePointer<Int32>, _ head: inout Int, _ tail: inout Int,
+                 _ mine: UInt32, _ other: UInt32) -> Bool {
+            let packed = UInt32(bitPattern: q[head]); head += 1
             let cx = Int(packed & 0xFFFF), cy = Int(packed >> 16)
             let cur = cy * cols + cx
-            let up = cur - cols, down = cur + cols
-
+            @inline(__always) func step(_ ni: Int, _ nx: Int, _ ny: Int) -> Bool {
+                let st = stamp[ni]
+                if st == other { return true }
+                if st == mine { return false }
+                if grid.blockedAt(ni, r) { return false }
+                stamp[ni] = mine
+                q[tail] = Int32(bitPattern: UInt32(ny << 16 | nx)); tail += 1
+                return false
+            }
             if cx > 0, cy > 0, cx < cols - 1, cy < rows - 1 {
-                // The four orthogonal neighbours are also the four corner cells
-                // the diagonals have to test, so they are tested once here
-                // instead of twice more inside each diagonal case.
+                let up = cur - cols, down = cur + cols
                 let bE = grid.blockedAt(cur + 1, r), bW = grid.blockedAt(cur - 1, r)
                 let bS = grid.blockedAt(down, r),    bN = grid.blockedAt(up, r)
-
                 if step(cur + 1, cx + 1, cy) { return true }
                 if step(cur - 1, cx - 1, cy) { return true }
                 if step(down, cx, cy + 1) { return true }
@@ -543,8 +539,6 @@ final class Router {
                 if !bW && !bN, step(up - 1, cx - 1, cy - 1) { return true }
                 if !bE && !bN, step(up + 1, cx + 1, cy - 1) { return true }
             } else {
-                // Edge cell: the same eight steps with the bounds tests the
-                // interior case is allowed to skip.
                 for di in 0..<8 {
                     let dx = Router.dx(di), dy = Router.dy(di)
                     let nx = cx + dx, ny = cy + dy
@@ -555,28 +549,36 @@ final class Router {
                     if step(ny * cols + nx, nx, ny) { return true }
                 }
             }
+            return false
         }
 
-        // Drained: everything enqueued is exactly one component and nothing
-        // routed out of it. Write that down for the probes still to come.
+        // Both floods, one pop each: whichever end is walled in drains first,
+        // so a failure costs twice the SMALLER pocket, never the open board.
+        while true {
+            if hG == tG { if remembers { mark(qG, tG, lab) }; return false }
+            if pop(qG, &hG, &tG, genG, genS) { return true }
+            if hS == tS { if remembers { mark(qS, tS, lab) }; return false }
+            if pop(qS, &hS, &tS, genS, genG) { return true }
+        }
+    }
+
+    /// Write down a drained flood as one pocket.
+    private func mark(_ q: UnsafeMutablePointer<Int32>, _ n: Int, _ lab: UnsafeMutableBufferPointer<UInt32>) {
         if nextLabel == .max {
-            label.update(repeating: 0)
-            nextLabel = 1
-            firstValidLabel = 1
+            label.update(repeating: 0); label1.update(repeating: 0)
+            nextLabel = 1; firstValidLabel = 1
         }
-        let c = nextLabel
-        nextLabel &+= 1
-        for k in 0..<tail {
-            let packed = UInt32(bitPattern: reachQueue[k])
-            label[Int(packed >> 16) * cols + Int(packed & 0xFFFF)] = c
+        let c = nextLabel; nextLabel &+= 1
+        for k in 0..<n {
+            let packed = UInt32(bitPattern: q[k])
+            lab[Int(packed >> 16) * grid.cols + Int(packed & 0xFFFF)] = c
         }
-        return false
     }
 
     /// Can a trace inside component `c` land on `goal`? Either the goal is in
     /// it, or it is enterable from a cell that is — the goal being exempt from
     /// the occupancy test, it may well be copper itself.
-    private func component(_ c: UInt32, touches goal: Int) -> Bool {
+    private func component(_ c: UInt32, touches goal: Int, _ label: UnsafeMutableBufferPointer<UInt32>) -> Bool {
         if label[goal] == c { return true }
         let cols = grid.cols, rows = grid.rows
         let gx = goal % cols, gy = goal / cols
@@ -619,13 +621,13 @@ final class Router {
         // Nothing below can find a corridor the pre-pass says is not there.
         if !reachable(from: start, to: goal, keepout: r) { return nil }
 
-        generation &+= 1
-        if generation == 0 {  // wrapped: stale stamps could alias
-            visitStamp.update(repeating: 0)
-            closedStamp.update(repeating: 0)
-            generation = 1
+        generation &+= 2                       // even = open, odd = closed
+        if generation < 2 {
+            for k in 0..<count { nodes[k].stamp = 0 }
+            generation = 2
         }
-        let gen = generation
+        let open = generation, closed = generation + 1
+        let nodes = self.nodes, offsets = self.offsets
         bucketHead.update(repeating: -1, count: Router.bucketCount)
         entryCount = 0
         scanBucket = 0
@@ -639,115 +641,86 @@ final class Router {
                 * hw * Routing.heuristicWeight
         }
 
-        gScore[start] = 0
-        visitStamp[start] = gen
-        cameFrom[start] = -1
-        dirOf[start] = Int8(heading)
-        recentDirs[start] = heading >= 0 ? (Router.noHistory << 4 | UInt32(heading)) & Router.historyMask
-                                         : Router.noHistory
+        nodes[start] = RouteNode(g: 0, stamp: open,
+                                 recent: heading >= 0 ? (Router.noHistory << 4 | UInt32(heading)) & Router.historyMask
+                                                      : Router.noHistory)
         enqueue(heuristic(Int(s.x), Int(s.y)), Int32(start))
 
         var pops = 0
         var found = false
-        let hug = grid.hug
+        let hug = grid.hug.baseAddress!
 
         while queued > 0 {
             let cur = Int(dequeue())
-            if closedStamp[cur] == gen { continue }
-            closedStamp[cur] = gen
+            if nodes[cur].stamp == closed { continue }
+            nodes[cur].stamp = closed
             if cur == goal { found = true; break }
             pops += 1
             if pops > Routing.budget { break }
 
-            let cx = cur % cols, cy = cur / cols
-            let cd = Int(dirOf[cur])
-            let curG = gScore[cur]
-            let history = recentDirs[cur]
-            let forbidden = forbiddenDirectionsMask(history)
+            let cy = cur / cols, cx = cur - cy * cols
+            let curG = nodes[cur].g
+            let history = nodes[cur].recent
+            let cd = Int(history & 0xF)        // 0xF = none
+            // Iterate the directions the spike rule allows rather than entering
+            // all eight and rejecting three inside: never leave more than 90
+            // degrees off the way the line arrived, nor off the way it was going
+            // a few cells back.
+            var candidates = UInt32(0xFF) & ~forbiddenDirectionsMask(history)
+            // Bounds, once per pop, as directions that do not exist.
+            if cx == 0 { candidates &= ~0b0011_1000 }
+            if cx == cols - 1 { candidates &= ~0b1000_0011 }
+            if cy == 0 { candidates &= ~0b1110_0000 }
+            if cy == rows - 1 { candidates &= ~0b0000_1110 }
+            // No corner cutting, decided once per pop: a blocked orthogonal
+            // takes both of its diagonals with it. Relaxing this roughly doubled
+            // seam continuity and trace count, and was reverted: it let copper
+            // overlap, and a trace never touching another is the rule that
+            // matters most.
+            if candidates & 0b1000_0010 != 0, cx < cols - 1, grid.blockedAt(cur + 1, r) { candidates &= ~0b1000_0010 }
+            if candidates & 0b0000_1010 != 0, cy < rows - 1, grid.blockedAt(cur + cols, r) { candidates &= ~0b0000_1010 }
+            if candidates & 0b0010_1000 != 0, cx > 0, grid.blockedAt(cur - 1, r) { candidates &= ~0b0010_1000 }
+            if candidates & 0b1010_0000 != 0, cy > 0, grid.blockedAt(cur - cols, r) { candidates &= ~0b1010_0000 }
 
-            // Iterate the directions the spike rule allows, rather than
-            // entering all eight and rejecting three of them inside.
-            //
-            // The rejection is the same either way; what changes is that a
-            // forbidden direction now costs nothing at all — no loop overhead,
-            // no dx/dy, no bounds test, no index arithmetic. Roughly three of
-            // eight are forbidden at any pop, so the body runs about five times
-            // instead of eight. Measured over five interleaved runs: 12.55 ms a
-            // tile to 11.93, boards bit-identical.
-            //
-            // Worth distinguishing from simply testing the mask earlier in the
-            // chain, which was tried and measured at nothing: the saving is in
-            // never entering the iteration, not in rejecting it sooner.
-            var candidates = UInt32(0xFF) & ~forbidden
             while candidates != 0 {
                 let di = candidates.trailingZeroBitCount
                 candidates &= candidates &- 1
-                let dx = Router.dx(di), dy = Router.dy(di)
-                let nx = cx + dx, ny = cy + dy
-                if nx < 0 || ny < 0 || nx >= cols || ny >= rows { continue }
-                let ni = ny * cols + nx
-                if closedStamp[ni] == gen { continue }
-                if ni != goal && grid.blocked(nx, ny, r) { continue }
-                // No corner cutting. Relaxing this — allowing a diagonal past
-                // an occupied orthogonal neighbour — roughly doubled seam
-                // continuity and trace count, and was reverted: measurement
-                // showed it reintroduced real copper overlaps. A trace never
-                // touching another trace is the rule that matters most. The
-                // connectivity it bought is recovered instead by not walling
-                // off whole footprints (see padKeepout).
-                if dx != 0 && dy != 0 {
-                    if grid.blocked(cx + dx, cy, r) || grid.blocked(cx, cy + dy, r) { continue }
-                }
-                // No spike: never leave more than 90 degrees off the way the
-                // line arrived, nor off the way it was going a few cells back.
-                // A single 135 degree vertex and a pair of 90s over five cells
-                // draw the same thing — a wedge with the line doubling back
-                // beside itself — and the turn cost alone only prices those.
+                let ni = cur + offsets[di]
+                let st = nodes[ni].stamp
+                if st == closed { continue }
+                if ni != goal && grid.blockedAt(ni, r) { continue }
                 var turn: Float = 0
-                if cd >= 0 {
+                if cd != 0xF {
                     let dd = Router.turnSteps(di, cd)
                     turn = dd == 0 ? 0 : (dd == 1 ? Routing.turn45
                                                   : Routing.turn90 * Float(dd) * 0.5)
                 }
-                let step: Float = (dx != 0 && dy != 0) ? Routing.diagonalStep : 1
-                let lane = lane(hug[ni])
-                let ng = curG + step * lane + turn
-                let known = visitStamp[ni] == gen ? gScore[ni] : .infinity
-                if ng < known {
-                    gScore[ni] = ng
-                    visitStamp[ni] = gen
-                    cameFrom[ni] = Int32(cur)
-                    dirOf[ni] = Int8(di)
-                    recentDirs[ni] = (history << 4 | UInt32(di)) & Router.historyMask
-                    enqueue(ng + heuristic(nx, ny), Int32(ni))
+                let step: Float = di & 1 != 0 ? Routing.diagonalStep : 1
+                let ng = curG + step * lane(hug[ni]) + turn
+                if st != open || ng < nodes[ni].g {
+                    nodes[ni] = RouteNode(g: ng, stamp: open,
+                                          recent: (history << 4 | UInt32(di)) & Router.historyMask)
+                    enqueue(ng + heuristic(cx + Router.dx(di), cy + Router.dy(di)), Int32(ni))
                 }
             }
         }
 
         guard found else { return nil }
-
-        // Two walks of the `cameFrom` chain, not one.
-        //
-        // Appending into an empty array grew it through every power of two on
-        // the way to a forty-cell path — seven allocations and seven copies —
-        // and then `reverse()` walked it again. Counting first costs a second
-        // pass over a chain that is already in cache and turns the whole thing
-        // into one exact-sized allocation, filled back to front so the reversal
-        // disappears too. This runs about a hundred times a tile and was the
-        // largest single source of allocation in generation.
-        var length = 0
+        // Two walks back along the arrival directions: count, then fill an
+        // exact-sized array back to front, so nothing grows and nothing is
+        // reversed.
+        var length = 1
         var c = goal
-        while c != -1 {
-            length += 1
-            c = visitStamp[c] == gen ? Int(cameFrom[c]) : -1
-        }
+        while c != start { length += 1; c -= offsets[Int(nodes[c].recent & 0xF)] }
         return [SIMD2<Int32>](unsafeUninitializedCapacity: length) { buf, initialised in
             var c = goal
             var i = length - 1
-            while c != -1 {
-                buf[i] = SIMD2(Int32(c % cols), Int32(c / cols))
+            while true {
+                let y = c / cols
+                buf[i] = SIMD2(Int32(c - y * cols), Int32(y))
+                if c == start { break }
                 i -= 1
-                c = visitStamp[c] == gen ? Int(cameFrom[c]) : -1
+                c -= offsets[Int(nodes[c].recent & 0xF)]
             }
             initialised = length
         }

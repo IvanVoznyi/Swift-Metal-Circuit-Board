@@ -48,7 +48,12 @@ final class TileRing: Sendable {
         case free        // nothing here
         case generating  // a worker owns it
         case filled      // CPU data in place, capsules not yet expanded
+        case expanding   // capsules being laid out on the GPU
         case ready       // expanded; safe to draw
+        /// The board changed while a worker was still generating into this
+        /// slot. Nobody may claim it until that worker hands it back, or two
+        /// workers write the same buffers at once.
+        case orphaned
     }
 
     /// Fixed capacities, in elements. A tile that would exceed one is clamped:
@@ -162,8 +167,15 @@ final class TileRing: Sendable {
                                   traceVertices: instances, solids: solids,
                                   glyphs: glyphs, atlases: atlases)
         book.withLock {
+            // A worker that started before the resize still holds its slot
+            // number, and will write through it into the new buffers.
+            var state = [State](repeating: .free, count: slots)
+            for s in 0..<min(slots, $0.state.count)
+            where $0.state[s] == .generating || $0.state[s] == .orphaned {
+                state[s] = .orphaned
+            }
             $0.slotCount = slots
-            $0.state = Array(repeating: .free, count: slots)
+            $0.state = state
             $0.tileIndex = Array(repeating: Int.min, count: slots)
             $0.counts = Array(repeating: Counts(), count: slots)
             $0.storage = storage
@@ -176,7 +188,8 @@ final class TileRing: Sendable {
     func invalidate() {
         book.withLock {
             for i in $0.state.indices {
-                $0.state[i] = .free
+                let busy = $0.state[i] == .generating || $0.state[i] == .orphaned
+                $0.state[i] = busy ? .orphaned : .free
                 $0.tileIndex[i] = Int.min
                 $0.counts[i] = Counts()
             }
@@ -253,10 +266,14 @@ final class TileRing: Sendable {
     /// distinction existed, the ring was regenerating about three hundred and
     /// thirty tiles a second to stand still — three cores, permanently, for a
     /// board that needs a new tile every eight seconds.
-    func claim(_ index: Int, keeping keep: Set<Int>,
-               wanted: Set<Int>) -> (slot: Int, epoch: UInt64)? {
+    ///
+    /// `expected` is the epoch the caller read together with its parameters. If
+    /// the board has changed since, the claim is refused: otherwise a tile of
+    /// the old board would be accepted as one of the new.
+    func claim(_ index: Int, keeping keep: Set<Int>, wanted: Set<Int>,
+               epoch expected: UInt64) -> (slot: Int, epoch: UInt64)? {
         book.withLock { b -> (slot: Int, epoch: UInt64)? in
-            guard b.slotCount > 0 else { return nil }
+            guard b.slotCount > 0, b.epoch == expected else { return nil }
             if let existing = b.tileIndex.firstIndex(of: index),
                b.state[existing] != .free {
                 return (existing, b.epoch)
@@ -302,9 +319,11 @@ final class TileRing: Sendable {
         }
     }
 
-    /// A worker gave up — release the slot rather than stranding it.
+    /// A worker gave up, or finished a tile of a board that is gone — release
+    /// the slot rather than stranding it.
     func abandon(_ slot: Int, index: Int, epoch workerEpoch: UInt64) {
         book.withLock { b in
+            if b.state[slot] == .orphaned { b.state[slot] = .free; return }
             guard workerEpoch == b.epoch, b.tileIndex[slot] == index,
                   b.state[slot] == .generating else { return }
             b.state[slot] = .free
@@ -314,7 +333,7 @@ final class TileRing: Sendable {
 
     func markReady(_ slot: Int, epoch expandEpoch: UInt64) {
         book.withLock { b in
-            if expandEpoch == b.epoch, b.state[slot] == .filled { b.state[slot] = .ready }
+            if expandEpoch == b.epoch, b.state[slot] == .expanding { b.state[slot] = .ready }
         }
     }
 
@@ -324,7 +343,11 @@ final class TileRing: Sendable {
     /// `rank` scores a tile index in tiles-from-the-viewport; lower goes first.
     /// It is a closure because only the renderer knows how each parallax layer
     /// maps its shifted indices back onto the strip.
-    func nextToExpand(rank: (Int) -> Int) -> (slot: Int, index: Int)? {
+    ///
+    /// The tile is marked as it is handed out. Left `filled` until the GPU was
+    /// done with it, it was still the best candidate on the next call, and a
+    /// frame's whole budget went on expanding one tile eight times over.
+    func nextToExpand(rank: (Int) -> Int) -> (slot: Int, index: Int, epoch: UInt64)? {
         // The candidates come out of the lock and `rank` is applied outside it.
         // `rank` is the renderer's closure, not `Sendable`, and the compiler is
         // right to stop it crossing — but it is also caller code, and running
@@ -343,7 +366,14 @@ final class TileRing: Sendable {
             let d = rank(candidate.index)
             if d < bestDistance { bestDistance = d; best = candidate }
         }
-        return best
+        guard let (slot, index) = best else { return nil }
+        // A worker may have evicted it in between; then there is simply nothing
+        // to expand until the next frame.
+        return book.withLock { b in
+            guard b.state[slot] == .filled, b.tileIndex[slot] == index else { return nil }
+            b.state[slot] = .expanding
+            return (slot, index, b.epoch)
+        }
     }
 
     /// Tiles that are `ready` and inside `range`, **far to near**, collected

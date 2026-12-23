@@ -81,6 +81,17 @@ fragment float4 backgroundFragment(FullscreenVary inputData [[stage_in]])
     return float4(finalBackgroundColor, 1.0);
 }
 
+// ── Dissolve ──────────────────────────────────────────────────────────────
+
+/// The outgoing board, laid over the finished new one at a falling weight.
+/// Same size, same pixel: a read, not a sample.
+fragment float4 dissolveFragment(FullscreenVary inputData [[stage_in]],
+                                 texture2d<float> outgoingTexture [[texture(0)]],
+                                 constant float &outgoingWeight   [[buffer(0)]])
+{
+    return float4(outgoingTexture.read(uint2(inputData.position.xy)).rgb, outgoingWeight);
+}
+
 // ── Temporal accumulation ─────────────────────────────────────────────────
 // Supersampling paid for in time rather than in fill rate.
 
